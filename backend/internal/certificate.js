@@ -9,6 +9,12 @@ import tempWrite from "temp-write";
 import dnsPlugins from "../certbot/dns-plugins.json" with { type: "json" };
 import { installPlugin } from "../lib/certbot.js";
 import { useLetsencryptServer, useLetsencryptStaging } from "../lib/config.js";
+import {
+	credentialValues,
+	redactCertbotOutput,
+	scrubCertbotLog,
+	validateDnsCredentials,
+} from "../lib/dns-credentials.js";
 import error from "../lib/error.js";
 import { getFirstDnsSubjectAltName, getSubjectCommonName } from "../lib/helpers.js";
 import utils from "../lib/utils.js";
@@ -90,44 +96,6 @@ const certbotHints = [
 ];
 
 /**
- * The values in a DNS credentials file ("key = value" lines), for redacting from certbot output.
- *
- * @param   {String} [credentials]
- * @returns {String[]}
- */
-const credentialValues = (credentials) =>
-	`${credentials || ""}`
-		.split("\n")
-		.map((line) => line.replace(/^[^=:]*[=:]/, "").trim())
-		.filter((value) => value.length >= 4);
-
-/**
- * Removes anything that could be a secret from certbot output before it leaves the server.
- * DNS plugins can echo provider errors verbatim, including request URLs that carry API keys in
- * the query string (e.g. "401 Client Error ... for url: https://...?token=..."), so this strips
- * the given credential values, URL query strings and userinfo, and key=value pairs whose name
- * looks secret.
- *
- * @param   {String}   text
- * @param   {String[]} [secrets]
- * @returns {String}
- */
-const redactCertbotOutput = (text, secrets = []) => {
-	let out = `${text || ""}`;
-	for (const secret of [...secrets].sort((a, b) => b.length - a.length)) {
-		out = out.split(secret).join("[REDACTED]");
-	}
-	return out
-		.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [REDACTED]")
-		.replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]*@/gi, "$1[REDACTED]@")
-		.replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s?#]*)\?[^\s#]*/gi, "$1?[REDACTED]")
-		.replace(
-			/\b([\w-]*(?:token|key|secret|password|passwd|pass|auth|credential|signature|sig)[\w-]*)(["']?\s*[=:]\s*["']?)[^\s"'&,;]+/gi,
-			"$1$2[REDACTED]",
-		);
-};
-
-/**
  * Turns certbot's stderr into a message the UI can show: a hint for common causes plus certbot's own reason.
  * The output is redacted first (see redactCertbotOutput), since DNS plugins can echo credentials.
  *
@@ -177,6 +145,11 @@ const runCertbot = async (args, opts, dnsProvider, credentials) => {
 			throw new error.ValidationError(certbotFailureMessage(err.message, dnsProvider, secrets));
 		}
 		throw err;
+	} finally {
+		// certbot writes its own debug log to /data/logs/letsencrypt.log, which the Logs page
+		// serves. Scrub any credential value certbot may have echoed into it, whether the run
+		// succeeded or failed.
+		await scrubCertbotLog(`${certbotLogsDir}/letsencrypt.log`, credentials);
 	}
 };
 
@@ -1112,6 +1085,16 @@ const internalCertificate = {
 	 * @returns {Promise}
 	 */
 	requestLetsEncryptSslWithDnsChallenge: async (certificate, email) => {
+		// certbot's configobj parser logs the offending line (credentials included) to its own
+		// log file when a credentials line is malformed, so reject it before certbot runs.
+		const credentialsError = validateDnsCredentials(
+			certificate.meta.dns_provider_credentials,
+			certificate.meta.dns_provider,
+		);
+		if (credentialsError) {
+			throw new error.ValidationError(credentialsError);
+		}
+
 		await installPlugin(certificate.meta.dns_provider);
 		const dnsPlugin = dnsPlugins[certificate.meta.dns_provider];
 		logger.info(
@@ -1333,6 +1316,10 @@ const internalCertificate = {
 		// the model directly to get at it.
 		const row = await certificateModel.query().where("id", certificate.id).first();
 		const credentials = row?.meta?.dns_provider_credentials;
+		const credentialsError = validateDnsCredentials(credentials, certificate.meta.dns_provider);
+		if (credentialsError) {
+			throw new error.ValidationError(credentialsError);
+		}
 		const credentialsLocation = `/etc/letsencrypt/credentials/credentials-${certificate.id}`;
 
 		if (credentials) {
